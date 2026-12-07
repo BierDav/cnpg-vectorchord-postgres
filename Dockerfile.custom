@@ -30,7 +30,7 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       "postgresql-server-dev-18=$pg" "libpq-dev=$pg" \
-      ca-certificates git cmake make gcc libc6-dev libssl-dev; \
+      ca-certificates git cmake make gcc libc6-dev libssl-dev libicu-dev; \
     git clone --quiet --depth 1 --branch "$TIMESCALEDB_VERSION" \
       https://github.com/timescale/timescaledb.git /src; \
     test "$(git -C /src rev-parse HEAD)" = "$TIMESCALEDB_COMMIT"; \
