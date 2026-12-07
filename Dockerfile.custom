@@ -1,18 +1,57 @@
 # The image the shared CloudNativePG cluster runs: CloudNativePG's PostgreSQL 18
-# operand plus VectorChord (pgvector is in the base already). Unlike upstream's
-# Dockerfile it uses the Debian trixie operand, the release the cluster runs on
-# (CloudNativePG's in-place major upgrade requires the same Debian release on
-# both sides), pins the base by digest, and verifies the VectorChord package.
+# operand plus VectorChord (pgvector is in the base already) and TimescaleDB.
+# Unlike upstream's Dockerfile it uses the Debian trixie operand, the release the
+# cluster runs on (CloudNativePG's in-place major upgrade requires the same
+# Debian release on both sides), pins the base by digest, and verifies the
+# VectorChord package and the TimescaleDB source.
 # Versions are pinned here, not taken from upstream's versions.yaml: a
-# VectorChord upgrade needs `ALTER EXTENSION vchord UPDATE` in the Photos
-# database, so it is a deliberate change (docs/custom-fork.md).
-FROM ghcr.io/cloudnative-pg/postgresql:18.2-system-trixie@sha256:3f44daf4c2ddea3481b018b3b004f91a439b93fc995a387f9aff69058bef19ac
+# VectorChord or TimescaleDB upgrade needs `ALTER EXTENSION ... UPDATE` in the
+# databases that use it, so it is a deliberate change (docs/custom-fork.md).
+FROM ghcr.io/cloudnative-pg/postgresql:18.2-system-trixie@sha256:3f44daf4c2ddea3481b018b3b004f91a439b93fc995a387f9aff69058bef19ac AS base
+
+# TimescaleDB (community edition, TSL included), compiled against the exact
+# PostgreSQL minor of the base. Timescale's own trixie packages are built per
+# PostgreSQL minor and require that minor or newer, so they would drag the
+# server forward; building here keeps both in step whenever the base moves.
+# The headers come from PGDG's archive at the version the base has installed.
+FROM base AS timescaledb
+ARG TIMESCALEDB_VERSION=2.32.2
+ARG TIMESCALEDB_COMMIT=7cd6caa4ba4916c2d22cade9c55fbef3035ee770
+USER root
+RUN set -eu; \
+    pg="$(dpkg-query -W -f='${Version}' postgresql-18)"; \
+    printf '%s\n' \
+      'Types: deb' \
+      'URIs: https://apt-archive.postgresql.org/pub/repos/apt' \
+      'Suites: trixie-pgdg-archive' \
+      'Components: main' \
+      'Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg' \
+      > /etc/apt/sources.list.d/pgdg-archive.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      "postgresql-server-dev-18=$pg" "libpq-dev=$pg" \
+      ca-certificates git cmake make gcc libc6-dev libssl-dev libicu-dev; \
+    git clone --quiet --depth 1 --branch "$TIMESCALEDB_VERSION" \
+      https://github.com/timescale/timescaledb.git /src; \
+    test "$(git -C /src rev-parse HEAD)" = "$TIMESCALEDB_COMMIT"; \
+    cd /src; \
+    ./bootstrap -DCMAKE_BUILD_TYPE=Release \
+      -DPG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
+      -DREGRESS_CHECKS=OFF -DTAP_CHECKS=OFF -DWARNINGS_AS_ERRORS=OFF \
+      -DSEND_TELEMETRY_DEFAULT=OFF; \
+    make -C build -j"$(nproc)"; \
+    make -C build install DESTDIR=/out; \
+    test -f "/out/usr/lib/postgresql/18/lib/timescaledb-${TIMESCALEDB_VERSION}.so"; \
+    test -f "/out/usr/lib/postgresql/18/lib/timescaledb-tsl-${TIMESCALEDB_VERSION}.so"; \
+    test -f /out/usr/share/postgresql/18/extension/timescaledb.control
+
+FROM base
 
 ARG TARGETARCH
 ARG VECTORCHORD_VERSION=0.5.3
 
 LABEL org.opencontainers.image.source="https://github.com/BierDav/cnpg-vectorchord-postgres"
-LABEL org.opencontainers.image.description="CloudNativePG PostgreSQL 18 (trixie) with VectorChord"
+LABEL org.opencontainers.image.description="CloudNativePG PostgreSQL 18 (trixie) with VectorChord and TimescaleDB"
 
 USER root
 
@@ -36,5 +75,8 @@ RUN set -eu; \
     test -f /usr/share/postgresql/18/extension/vector.control; \
     rm -f /tmp/vchord.deb; \
     rm -rf /var/lib/apt/lists/* /var/cache/* /var/log/*
+
+# Only the extension's libraries and SQL files; owned by root like the rest.
+COPY --from=timescaledb /out/ /
 
 USER 26

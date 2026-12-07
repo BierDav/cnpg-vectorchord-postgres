@@ -26,6 +26,7 @@ jobs:
       base_tag: ${{ steps.ver.outputs.base_tag }}
       release_tag: ${{ steps.ver.outputs.release_tag }}
       vectorchord: ${{ steps.ver.outputs.vectorchord }}
+      timescaledb: ${{ steps.ver.outputs.timescaledb }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,8 +38,10 @@ jobs:
           set -euo pipefail
           pg="$(sed -n 's|^FROM ghcr.io/cloudnative-pg/postgresql:\([0-9.]*\)-system-trixie@.*|\1|p' Dockerfile.custom)"
           vchord="$(sed -n 's|^ARG VECTORCHORD_VERSION=\(.*\)$|\1|p' Dockerfile.custom)"
-          test -n "$pg" && test -n "$vchord"
-          base="${pg}-vchord${vchord}"
+          ts="$(sed -n 's|^ARG TIMESCALEDB_VERSION=\(.*\)$|\1|p' Dockerfile.custom)"
+          test "$(printf '%s\n' "$pg" | wc -l)" = 1
+          test -n "$pg" && test -n "$vchord" && test -n "$ts"
+          base="${pg}-vchord${vchord}-ts${ts}"
           git fetch --quiet --tags origin
           max=0
           while IFS= read -r tag; do
@@ -49,6 +52,7 @@ jobs:
             echo "base_tag=${base}"
             echo "release_tag=${base}-custom.$((max + 1))"
             echo "vectorchord=${vchord}"
+            echo "timescaledb=${ts}"
           } >> "$GITHUB_OUTPUT"
           # Upstream's versions.yaml moves with every sync; this fork pins its own.
           up_pg="$(grep -o '"18\.[0-9]*"' versions.yaml | tr -d '"' | head -1 || true)"
@@ -86,22 +90,29 @@ jobs:
           load: true
           tags: local:${{ matrix.arch }}
       # What the cluster relies on: user 26, and a fresh cluster that preloads
-      # vchord and creates both extensions at the pinned version.
+      # vchord and timescaledb and creates the extensions at the pinned versions.
       - name: Test
         env:
           VCHORD: ${{ needs.prepare.outputs.vectorchord }}
+          TIMESCALEDB: ${{ needs.prepare.outputs.timescaledb }}
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint /bin/bash -e VCHORD "local:${{ matrix.arch }}" -ec '
+          docker run --rm --entrypoint /bin/bash -e VCHORD -e TIMESCALEDB "local:${{ matrix.arch }}" -ec '
             test "$(id -u)" = 26
             export PATH=/usr/lib/postgresql/18/bin:$PATH
+            if ldd /usr/lib/postgresql/18/lib/timescaledb*.so | grep "not found"; then exit 1; fi
             initdb -D /tmp/pg >/dev/null
-            pg_ctl -D /tmp/pg -o "-c shared_preload_libraries=vchord -k /tmp -c listen_addresses=" -w start >/dev/null
+            pg_ctl -D /tmp/pg -o "-c shared_preload_libraries=vchord,timescaledb -c timescaledb.telemetry_level=off -k /tmp -c listen_addresses=" -w start >/dev/null
             psql -h /tmp -d postgres -v ON_ERROR_STOP=1 -Atc "CREATE EXTENSION vchord CASCADE"
             got="$(psql -h /tmp -d postgres -Atc "SELECT extversion FROM pg_extension WHERE extname = '\''vchord'\''")"
             psql -h /tmp -d postgres -Atc "SELECT extname, extversion FROM pg_extension ORDER BY 1"
             test "$got" = "$VCHORD"
             psql -h /tmp -d postgres -v ON_ERROR_STOP=1 -Atc "CREATE TABLE t (v vector(3)); INSERT INTO t VALUES ('\''[1,2,3]'\''), ('\''[3,2,1]'\''); CREATE INDEX ON t USING vchordrq (v vector_l2_ops); SELECT count(*) FROM t"
+            psql -h /tmp -d postgres -v ON_ERROR_STOP=1 -Atc "CREATE EXTENSION timescaledb"
+            got="$(psql -h /tmp -d postgres -Atc "SELECT extversion FROM pg_extension WHERE extname = '\''timescaledb'\''")"
+            test "$got" = "$TIMESCALEDB"
+            test "$(psql -h /tmp -d postgres -Atc "SHOW timescaledb.license")" = timescale
+            psql -h /tmp -d postgres -v ON_ERROR_STOP=1 -Atc "CREATE TABLE m (ts timestamptz NOT NULL, v double precision); SELECT create_hypertable('\''m'\'', by_range('\''ts'\'')); INSERT INTO m SELECT g, 1 FROM generate_series(now() - interval '\''3 days'\'', now(), interval '\''1 hour'\'') g; ALTER TABLE m SET (timescaledb.compress); SELECT count(compress_chunk(c)) FROM show_chunks('\''m'\'') c; SELECT count(*) FROM m"
             pg_ctl -D /tmp/pg -w stop >/dev/null'
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'

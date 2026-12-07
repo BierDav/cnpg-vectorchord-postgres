@@ -16,7 +16,7 @@ ignore = [".github/**", "docs/custom-fork.md"]
 
 [[patch]]
 id = "trixie-image"
-summary = "PostgreSQL 18 on the Debian trixie operand with a pinned, verified VectorChord, published to ghcr.io/bierdav/cnpg-vectorchord-postgres"
+summary = "PostgreSQL 18 on the Debian trixie operand with a pinned, verified VectorChord and TimescaleDB, published to ghcr.io/bierdav/cnpg-vectorchord-postgres"
 paths = ["Dockerfile.custom"]
-tests = [".github/workflows/custom-release.yml (build: CREATE EXTENSION vchord on a fresh cluster)"]
+tests = [".github/workflows/custom-release.yml (build: CREATE EXTENSION vchord and timescaledb on a fresh cluster)"]
 upstream = "none"
